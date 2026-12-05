@@ -1,0 +1,17 @@
+[package]
+name = "palettelab"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+image = "0.25"
+rayon = "1.10"
+rfd = "0.15"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
