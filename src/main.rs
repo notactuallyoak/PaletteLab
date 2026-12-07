@@ -17,6 +17,25 @@ use std::{
     time::Instant,
 };
 
+/// Releases unused heap pages back to Windows immediately so Task Manager reflects freed RAM
+#[cfg(windows)]
+fn trim_memory() {
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessWorkingSetSize(
+            h_process: isize,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+        ) -> i32;
+    }
+    unsafe {
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(windows))]
+fn trim_memory() {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DitherMethod {
     None,
@@ -88,7 +107,6 @@ impl OutputFormat {
     }
 }
 
-/// 4x4 Bayer matrix matching main.py
 const BAYER_4X4: [[f32; 4]; 4] = [
     [0.0 / 16.0 - 0.5, 8.0 / 16.0 - 0.5, 2.0 / 16.0 - 0.5, 10.0 / 16.0 - 0.5],
     [12.0 / 16.0 - 0.5, 4.0 / 16.0 - 0.5, 14.0 / 16.0 - 0.5, 6.0 / 16.0 - 0.5],
@@ -98,7 +116,7 @@ const BAYER_4X4: [[f32; 4]; 4] = [
 
 struct PaletteLut {
     palette: Vec<[u8; 3]>,
-    lut: Vec<u8>,
+    lut: Box<[u8; 32 * 32 * 32]>,
 }
 
 impl PaletteLut {
@@ -126,7 +144,10 @@ impl PaletteLut {
             }
             *entry = best_i;
         });
-        Self { palette, lut }
+        Self {
+            palette,
+            lut: lut.into_boxed_slice().try_into().unwrap(),
+        }
     }
 
     #[inline(always)]
@@ -275,6 +296,7 @@ fn apply_bayer_dithering(src: &RgbImage, num_colors: usize) -> RgbImage {
     out
 }
 
+/// Uses compact i16 buffer (6 bytes/px instead of 12 bytes/px) + integer diffusion
 fn apply_error_diffusion(
     src: &RgbImage,
     num_colors: usize,
@@ -296,10 +318,10 @@ fn apply_error_diffusion(
     let height = h as usize;
     let mut out = RgbImage::new(w, h);
 
-    let mut buf: Vec<[f32; 3]> = src
+    let mut buf: Vec<[i16; 3]> = src
         .as_raw()
         .chunks_exact(3)
-        .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+        .map(|p| [p[0] as i16, p[1] as i16, p[2] as i16])
         .collect();
 
     for y in 0..height {
@@ -309,46 +331,48 @@ fn apply_error_diffusion(
         for x in 0..width {
             let idx = y * width + x;
             let old = buf[idx];
-            let r = old[0].clamp(0.0, 255.0) as u8;
-            let g = old[1].clamp(0.0, 255.0) as u8;
-            let b = old[2].clamp(0.0, 255.0) as u8;
+            let r = old[0].clamp(0, 255) as u8;
+            let g = old[1].clamp(0, 255) as u8;
+            let b = old[2].clamp(0, 255) as u8;
 
             let new_rgb = lut.nearest(r, g, b);
             out.put_pixel(x as u32, y as u32, Rgb(new_rgb));
 
             let err = [
-                old[0] - new_rgb[0] as f32,
-                old[1] - new_rgb[1] as f32,
-                old[2] - new_rgb[2] as f32,
+                old[0] - new_rgb[0] as i16,
+                old[1] - new_rgb[1] as i16,
+                old[2] - new_rgb[2] as i16,
             ];
 
-            let mut diffuse = |dx: isize, dy: isize, factor: f32| {
+            let mut diffuse = |dx: isize, dy: isize, num: i16, shift: u32| {
                 let nx = x as isize + dx;
                 let ny = y as isize + dy;
                 if nx >= 0 && nx < width as isize && ny >= 0 && ny < height as isize {
                     let n_idx = ny as usize * width + nx as usize;
-                    buf[n_idx][0] += err[0] * factor;
-                    buf[n_idx][1] += err[1] * factor;
-                    buf[n_idx][2] += err[2] * factor;
+                    buf[n_idx][0] = buf[n_idx][0].saturating_add((err[0] * num) >> shift);
+                    buf[n_idx][1] = buf[n_idx][1].saturating_add((err[1] * num) >> shift);
+                    buf[n_idx][2] = buf[n_idx][2].saturating_add((err[2] * num) >> shift);
                 }
             };
 
             if is_atkinson {
-                let f = 1.0 / 8.0;
-                diffuse(1, 0, f);
-                diffuse(2, 0, f);
-                diffuse(-1, 1, f);
-                diffuse(0, 1, f);
-                diffuse(1, 1, f);
-                diffuse(0, 2, f);
+                diffuse(1, 0, 1, 3);
+                diffuse(2, 0, 1, 3);
+                diffuse(-1, 1, 1, 3);
+                diffuse(0, 1, 1, 3);
+                diffuse(1, 1, 1, 3);
+                diffuse(0, 2, 1, 3);
             } else {
-                diffuse(1, 0, 7.0 / 16.0);
-                diffuse(-1, 1, 3.0 / 16.0);
-                diffuse(0, 1, 5.0 / 16.0);
-                diffuse(1, 1, 1.0 / 16.0);
+                diffuse(1, 0, 7, 4);
+                diffuse(-1, 1, 3, 4);
+                diffuse(0, 1, 5, 4);
+                diffuse(1, 1, 1, 4);
             }
         }
     }
+
+    drop(buf);
+    drop(lut);
 
     if cancel.load(Ordering::Relaxed) {
         None
@@ -425,6 +449,7 @@ impl Default for PaletteLabApp {
 impl PaletteLabApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         Self::apply_styles(&cc.egui_ctx);
+        trim_memory();
         Self::default()
     }
 
@@ -452,12 +477,18 @@ impl PaletteLabApp {
             .pick_file()
         {
             if let Ok(dyn_img) = image::open(&path) {
+                // Drop previous image buffers before allocating new ones
+                self.before_tex = None;
+                self.after_tex = None;
+                self.processed_image = None;
+                self.original_image = None;
+
                 let rgb = dyn_img.to_rgb8();
+                drop(dyn_img);
+
                 let color_img = Self::rgb_to_color_image(&rgb);
                 self.before_tex =
                     Some(ctx.load_texture("before_tex", color_img, TextureOptions::LINEAR));
-                self.after_tex = None;
-                self.processed_image = None;
                 self.original_image = Some(Arc::new(rgb));
                 self.file_path = Some(path);
                 self.process_image(ctx);
@@ -502,12 +533,18 @@ impl PaletteLabApp {
     fn poll_worker(&mut self, ctx: &egui::Context) {
         if let Some(ref rx) = self.result_rx {
             if let Ok(res) = rx.try_recv() {
+                self.processed_image = None;
+                self.after_tex = None;
+
                 let color_img = Self::rgb_to_color_image(&res.image);
                 self.after_tex =
                     Some(ctx.load_texture("after_tex", color_img, TextureOptions::NEAREST));
                 self.processed_image = Some(res.image);
                 self.last_render_ms = Some(res.elapsed_ms);
                 self.is_processing = false;
+
+                // Reclaim temporary worker heap allocations immediately
+                trim_memory();
             }
         }
     }
@@ -547,6 +584,7 @@ impl PaletteLabApp {
                     format!("Saved to {}", save_path.display()),
                     Instant::now(),
                 ));
+                trim_memory();
             }
         }
     }
@@ -957,6 +995,7 @@ impl eframe::App for PaletteLabApp {
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
+        centered: true,
         viewport: egui::ViewportBuilder::default()
             .with_title("PaletteLab - Image color reduction app")
             .with_inner_size([640.0, 720.0])
