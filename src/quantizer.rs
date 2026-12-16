@@ -1,4 +1,4 @@
-use image::{ImageFormat, Rgb, RgbImage};
+use image::{ImageFormat, RgbImage};
 use rayon::prelude::*;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -90,11 +90,14 @@ struct PaletteLut {
 }
 
 impl PaletteLut {
-    fn from_image(img: &RgbImage, max_colors: usize) -> Self {
-        let palette = Self::build_mediancut_palette(img, max_colors.clamp(2, 256));
+    fn from_image(img: &RgbImage, max_colors: usize, cancel: &AtomicBool) -> Option<Self> {
+        let palette = Self::build_mediancut_palette(img, max_colors.clamp(2, 256), cancel)?;
         let mut lut = vec![0u8; 32 * 32 * 32];
 
         lut.par_iter_mut().enumerate().for_each(|(idx, entry)| {
+            if idx & 1023 == 0 && cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let r5 = (idx >> 10) & 0x1F;
             let g5 = (idx >> 5) & 0x1F;
             let b5 = idx & 0x1F;
@@ -117,10 +120,14 @@ impl PaletteLut {
             *entry = best_i;
         });
 
-        Self {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+
+        Some(Self {
             palette,
             lut: lut.into_boxed_slice().try_into().unwrap(),
-        }
+        })
     }
 
     #[inline(always)]
@@ -129,11 +136,15 @@ impl PaletteLut {
         self.palette[self.lut[idx] as usize]
     }
 
-    fn build_mediancut_palette(img: &RgbImage, max_colors: usize) -> Vec<[u8; 3]> {
+    fn build_mediancut_palette(
+        img: &RgbImage,
+        max_colors: usize,
+        cancel: &AtomicBool,
+    ) -> Option<Vec<[u8; 3]>> {
         let raw = img.as_raw();
         let total_pixels = raw.len() / 3;
         if total_pixels == 0 {
-            return vec![[0, 0, 0]];
+            return Some(vec![[0, 0, 0]]);
         }
 
         let step = (total_pixels / 65_536).max(1);
@@ -144,12 +155,16 @@ impl PaletteLut {
             .collect();
 
         if pixels.is_empty() {
-            return vec![[0, 0, 0]];
+            return Some(vec![[0, 0, 0]]);
         }
 
         let mut buckets: Vec<Vec<[u8; 3]>> = vec![pixels];
 
         while buckets.len() < max_colors {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+
             let mut split_idx = None;
             let mut best_score = 0usize;
 
@@ -209,16 +224,18 @@ impl PaletteLut {
             buckets.push(right);
         }
 
-        buckets
-            .into_iter()
-            .map(|b| {
-                let len = b.len() as u64;
-                let (sr, sg, sb) = b.iter().fold((0u64, 0u64, 0u64), |acc, p| {
-                    (acc.0 + p[0] as u64, acc.1 + p[1] as u64, acc.2 + p[2] as u64)
-                });
-                [(sr / len) as u8, (sg / len) as u8, (sb / len) as u8]
-            })
-            .collect()
+        Some(
+            buckets
+                .into_iter()
+                .map(|b| {
+                    let len = b.len() as u64;
+                    let (sr, sg, sb) = b.iter().fold((0u64, 0u64, 0u64), |acc, p| {
+                        (acc.0 + p[0] as u64, acc.1 + p[1] as u64, acc.2 + p[2] as u64)
+                    });
+                    [(sr / len) as u8, (sg / len) as u8, (sb / len) as u8]
+                })
+                .collect(),
+        )
     }
 }
 
@@ -243,16 +260,17 @@ impl ImageQuantizer {
         }
 
         match method {
-            DitherMethod::None => Some(Self::posterize(src, num_colors)),
-            DitherMethod::Bayer => Some(Self::bayer(src, num_colors)),
+            DitherMethod::None => Self::posterize(src, num_colors, cancel),
+            DitherMethod::Bayer => Self::bayer(src, num_colors, cancel),
             DitherMethod::FloydSteinberg => Self::error_diffuse(src, num_colors, false, cancel),
             DitherMethod::Atkinson => Self::error_diffuse(src, num_colors, true, cancel),
         }
     }
 
-    fn posterize(src: &RgbImage, num_colors: usize) -> RgbImage {
+    fn posterize(src: &RgbImage, num_colors: usize, cancel: &AtomicBool) -> Option<RgbImage> {
         let levels = (num_colors as f32).cbrt().round().max(2.0);
         let step = 255.0 / (levels - 1.0);
+        let inv_step = (levels - 1.0) / 255.0;
         let (w, h) = src.dimensions();
         let mut out = RgbImage::new(w, h);
 
@@ -261,16 +279,21 @@ impl ImageQuantizer {
             .zip(src.as_raw().par_chunks_exact(3))
             .for_each(|(dst, s)| {
                 for c in 0..3 {
-                    dst[c] = ((s[c] as f32 / step).round() * step).clamp(0.0, 255.0) as u8;
+                    dst[c] = ((s[c] as f32 * inv_step).round() * step).clamp(0.0, 255.0) as u8;
                 }
             });
 
-        out
+        if cancel.load(Ordering::Relaxed) {
+            None
+        } else {
+            Some(out)
+        }
     }
 
-    fn bayer(src: &RgbImage, num_colors: usize) -> RgbImage {
+    fn bayer(src: &RgbImage, num_colors: usize, cancel: &AtomicBool) -> Option<RgbImage> {
         let levels = (num_colors as f32).cbrt().round().max(2.0);
         let step = 255.0 / (levels - 1.0).max(1.0);
+        let inv_step = (levels - 1.0).max(1.0) / 255.0;
         let (w, h) = src.dimensions();
         let width = w as usize;
         let mut out = RgbImage::new(w, h);
@@ -279,18 +302,25 @@ impl ImageQuantizer {
             .par_chunks_exact_mut(width * 3)
             .enumerate()
             .for_each(|(y, dst_row)| {
+                if y & 63 == 0 && cancel.load(Ordering::Relaxed) {
+                    return;
+                }
                 let src_row = &src.as_raw()[y * width * 3..(y + 1) * width * 3];
                 for x in 0..width {
                     let threshold = Self::BAYER_4X4[y & 3][x & 3] * step;
                     let base = x * 3;
                     for c in 0..3 {
                         let t = src_row[base + c] as f32 + threshold;
-                        dst_row[base + c] = ((t / step).round() * step).clamp(0.0, 255.0) as u8;
+                        dst_row[base + c] = ((t * inv_step).round() * step).clamp(0.0, 255.0) as u8;
                     }
                 }
             });
 
-        out
+        if cancel.load(Ordering::Relaxed) {
+            None
+        } else {
+            Some(out)
+        }
     }
 
     fn error_diffuse(
@@ -299,15 +329,13 @@ impl ImageQuantizer {
         is_atkinson: bool,
         cancel: &Arc<AtomicBool>,
     ) -> Option<RgbImage> {
-        let lut = PaletteLut::from_image(src, num_colors);
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
+        let lut = PaletteLut::from_image(src, num_colors, cancel)?;
 
         let (w, h) = src.dimensions();
         let width = w as usize;
         let height = h as usize;
         let mut out = RgbImage::new(w, h);
+        let dst_raw = out.as_mut();
 
         let mut buf: Vec<[i16; 3]> = src
             .as_raw()
@@ -327,7 +355,8 @@ impl ImageQuantizer {
                     old[1].clamp(0, 255) as u8,
                     old[2].clamp(0, 255) as u8,
                 );
-                out.put_pixel(x as u32, y as u32, Rgb(new_rgb));
+                let out_base = idx * 3;
+                dst_raw[out_base..out_base + 3].copy_from_slice(&new_rgb);
 
                 let err = [
                     old[0] - new_rgb[0] as i16,

@@ -76,6 +76,7 @@ impl PaletteLabApp {
             self.original_image = Some(Arc::new(rgb));
             self.file_path = Some(path);
             self.trigger_render(ctx);
+            SystemUtils::trim_memory();
         }
     }
 

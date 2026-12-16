@@ -2,7 +2,7 @@ use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke,
     StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
-use image::RgbImage;
+use image::{imageops::FilterType, RgbImage};
 
 pub struct SplitViewfinder {
     before_tex: Option<TextureHandle>,
@@ -21,8 +21,19 @@ impl Default for SplitViewfinder {
 }
 
 impl SplitViewfinder {
+    const MAX_PREVIEW_DIM: u32 = 1280;
+
     fn to_color_image(img: &RgbImage) -> ColorImage {
-        ColorImage::from_rgb([img.width() as usize, img.height() as usize], img.as_raw())
+        let (w, h) = img.dimensions();
+        if w > Self::MAX_PREVIEW_DIM || h > Self::MAX_PREVIEW_DIM {
+            let scale = Self::MAX_PREVIEW_DIM as f32 / w.max(h) as f32;
+            let nw = ((w as f32 * scale).round() as u32).max(1);
+            let nh = ((h as f32 * scale).round() as u32).max(1);
+            let resized = image::imageops::resize(img, nw, nh, FilterType::Nearest);
+            ColorImage::from_rgb([nw as usize, nh as usize], resized.as_raw())
+        } else {
+            ColorImage::from_rgb([w as usize, h as usize], img.as_raw())
+        }
     }
 
     pub fn clear(&mut self) {
