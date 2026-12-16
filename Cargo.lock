@@ -1802,7 +1802,7 @@ dependencies = [
 
 [[package]]
 name = "palettelab"
-version = "1.0.1"
+version = "1.0.3"
 dependencies = [
  "eframe",
  "egui",

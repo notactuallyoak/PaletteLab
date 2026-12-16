@@ -330,6 +330,10 @@ impl eframe::App for PaletteLabApp {
             ctx.request_repaint();
         }
 
+        if self.worker.is_busy() {
+            ctx.request_repaint();
+        }
+
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -350,7 +354,7 @@ impl eframe::App for PaletteLabApp {
                     ui,
                     ctx,
                     preview_height,
-                    self.worker.is_busy(),
+                    self.worker.show_loading(),
                     self.worker.status_message(),
                     Self::ACCENT,
                 );

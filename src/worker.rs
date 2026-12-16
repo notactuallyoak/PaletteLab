@@ -8,7 +8,7 @@ use std::{
         Arc,
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub struct RenderOutput {
@@ -19,14 +19,24 @@ pub struct RenderOutput {
 #[derive(Default)]
 pub struct RenderWorker {
     is_busy: bool,
+    started_at: Option<Instant>,
     status_message: String,
     cancel_flag: Option<Arc<AtomicBool>>,
     receiver: Option<Receiver<RenderOutput>>,
 }
 
 impl RenderWorker {
+    const OVERLAY_DELAY: Duration = Duration::from_millis(80);
+
     pub fn is_busy(&self) -> bool {
         self.is_busy
+    }
+
+    pub fn show_loading(&self) -> bool {
+        self.is_busy
+            && self
+                .started_at
+                .is_some_and(|t| t.elapsed() >= Self::OVERLAY_DELAY)
     }
 
     pub fn status_message(&self) -> &str {
@@ -47,6 +57,7 @@ impl RenderWorker {
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(cancel.clone());
         self.is_busy = true;
+        self.started_at = Some(Instant::now());
         self.status_message = format!("Processing {}...", method.hyphen_label());
 
         let (tx, rx) = mpsc::channel();
@@ -69,6 +80,7 @@ impl RenderWorker {
         let rx = self.receiver.as_ref()?;
         if let Ok(output) = rx.try_recv() {
             self.is_busy = false;
+            self.started_at = None;
             Some(output)
         } else {
             None
